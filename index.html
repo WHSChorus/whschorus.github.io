@@ -29,10 +29,11 @@
 <body>
 <header><h1>WHS Chorus Practice Room</h1></header>
 <main>
+  <p id="absence" hidden><strong>After-school absence:</strong> fill out the form from your email first. Then open the Practice Room to make your recording.</p>
   <p>Sign in with your <strong>school</strong> Google account, not your personal Gmail.</p>
 
   <!-- If the student link ever changes, replace the address inside the quotes on the next line. -->
-  <a class="go" href="https://script.google.com/a/macros/palmbeachschools.org/s/AKfycbwBiMN9hxoeM-QSbjmgJlM_r6b6k-_j5E7xH0d_Uf5WkVh4UOu4Yb3bVGe2yi45cvDT/exec">Open the Practice Room</a>
+  <a class="go" id="go" href="https://script.google.com/a/macros/palmbeachschools.org/s/AKfycbwBiMN9hxoeM-QSbjmgJlM_r6b6k-_j5E7xH0d_Uf5WkVh4UOu4Yb3bVGe2yi45cvDT/exec">Open the Practice Room</a>
 
   <h2>Did you see “Sorry, unable to open the file”?</h2>
   <p>You may be signed in to your personal Google account. Choose your device to fix it:</p>
@@ -85,5 +86,13 @@
 
   <p class="note">Private and Incognito windows ask you to sign in each time. The “stay signed in” steps fix that.</p>
 </main>
+<script>
+  /* Links in absence emails end with ?absence=code. Pass the code along. */
+  var code = new URLSearchParams(location.search).get('absence');
+  if (code !== null) {
+    document.getElementById('go').href += '?absence=' + code.replace(/\D/g, '');
+    document.getElementById('absence').hidden = false;
+  }
+</script>
 </body>
 </html>

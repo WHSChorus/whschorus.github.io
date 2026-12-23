@@ -1,0 +1,300 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Chorus Recorder</title>
+<!-- This page stores nothing and contacts no server. It hands the recording back
+     to the Google Apps Script page that opened it, and to nothing else. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline' 'self'; worker-src 'self' blob:; media-src blob:; img-src data: blob:; font-src data: blob:">
+<style>
+  :root { color-scheme: light; --ink:#0a1f44; --soft:#4a5b7c; --line:#c5d2e8; --go:#0b3d91; --rec:#b92d27; }
+  * { box-sizing:border-box; }
+  body { margin:0; padding:24px; background:#eaf1fc; color:var(--ink); font:17px/1.5 system-ui, Roboto, sans-serif; }
+  main { max-width:440px; margin:0 auto; }
+  h1 { font-size:24px; line-height:1.2; margin:0 0 4px; overflow-wrap:anywhere; }
+  p { margin:0 0 14px; } .soft { color:var(--soft); }
+  #clock { font-size:64px; line-height:1; font-weight:700; font-variant-numeric:tabular-nums; margin:22px 0 14px; }
+  #clock.live { color:var(--rec); }
+  .meter { height:14px; background:#fff; border:1px solid #6e82a8; border-radius:7px; overflow:hidden; margin-bottom:18px; }
+  #level { height:100%; width:100%; background:var(--go); transform:scaleX(0); transform-origin:left; }
+  button, a.button { display:inline-block; min-height:50px; padding:11px 20px; margin:0 8px 10px 0; font:inherit; font-weight:700; border-radius:8px; border:2px solid var(--ink); background:#fff; color:var(--ink); cursor:pointer; text-decoration:none; }
+  button:disabled { opacity:.5; cursor:default; }
+  #record, #stop { background:var(--rec); border-color:var(--rec); color:#fff; }
+  #send { background:var(--go); border-color:var(--go); color:#fff; }
+  :focus-visible { outline:3px solid #f2a900; outline-offset:2px; }
+  label { display:flex; gap:10px; align-items:center; margin-bottom:16px; } input { width:22px; height:22px; flex:none; }
+  audio { width:100%; margin-bottom:14px; }
+  #status { font-weight:600; min-height:1.5em; margin-top:8px; } #status.bad { color:var(--rec); } #status.good { color:var(--go); }
+  #startTrack { background:var(--go); border-color:var(--go); color:#fff; }
+  #notes { margin-top:18px; padding:14px 16px; background:#fff; border-radius:8px; }
+  #notes h2 { font-size:17px; margin:0 0 2px; } #notes p { white-space:pre-line; overflow-wrap:anywhere; } #notes > :last-child { margin-bottom:0; }
+  main.wide { max-width:900px; }
+  main.wide #app { display:contents; }
+  main.wide #bar { position:sticky; top:0; z-index:2; background:#eaf1fc; padding:8px 0 4px; border-bottom:1px solid var(--line); }
+  main.wide.review #bar { position:static; border:0; }
+  main.wide #clock { font-size:40px; margin:0 0 8px; }
+  #musicToggle[aria-pressed=true] { background:var(--go); border-color:var(--go); color:#fff; }
+  #pdf { width:100%; min-height:48px; padding:8px 10px; font:inherit; color:inherit; background:#fff; border:1.5px solid #6e82a8; border-radius:8px; }
+  #musicBox { margin-top:18px; } #musicNote { font-weight:600; }
+  [hidden] { display:none !important; }
+</style>
+</head>
+<body>
+<main id="main">
+  <h1 id="title">Chorus Recorder</h1>
+  <p class="soft" id="intro">Connecting to the practice page…</p>
+  <div id="app" hidden>
+    <div id="bar">
+    <div id="clock">0:00</div>
+    <div class="meter" aria-hidden="true"><div id="level"></div></div>
+    <label id="withTrackRow" hidden><input type="checkbox" id="withTrack" checked> Play the track while I sing</label>
+    <button id="record" type="button">Record</button>
+    <button id="startTrack" type="button" hidden>Start the track</button>
+    <button id="stop" type="button" hidden>Stop</button>
+    </div>
+    <div id="review" hidden>
+      <audio id="playback" controls></audio>
+      <button id="send" type="button">Send to teacher</button>
+      <button id="again" type="button">Record again</button>
+      <a class="button" id="copy">Save a copy</a>
+    </div>
+  </div>
+  <p id="status" role="status"></p>
+  <section id="notes" aria-label="What you wrote on your form" hidden></section>
+  <section id="musicBox" aria-label="Sheet music" hidden>
+    <button id="musicToggle" type="button" aria-pressed="false">Show Sheet Music</button>
+    <div id="music" hidden>
+      <p id="pdfRow" hidden><select id="pdf" aria-label="Choose the music"></select></p>
+      <p id="musicNote" role="status"></p>
+      <div id="pages"></div>
+    </div>
+  </section>
+</main>
+<script src="music.js"></script>
+<script>
+(function () {
+  var MAX_SECONDS = 15 * 60;
+  var $ = function (id) { return document.getElementById(id); };
+  var parentOrigin = null, track = null, recorder = null, stream = null, context = null;
+  var blob = null, started = 0, seconds = 0, tick = null, frame = null, sent = false, awake = null, slow = null, left = false, speakFirst = false;
+
+  function say(text, kind) { $('status').textContent = text || ''; $('status').className = kind || ''; }
+  function clock(s) { return Math.floor(s / 60) + ':' + String(Math.floor(s % 60)).padStart(2, '0'); }
+  function show(name) {
+    $('record').hidden = name !== 'idle'; $('stop').hidden = name !== 'live'; $('startTrack').hidden = true; $('review').hidden = name !== 'review';
+    $('withTrackRow').hidden = !track || name !== 'idle';
+    $('main').classList.toggle('review', name === 'review');
+    $('clock').className = name === 'live' ? 'live' : '';
+  }
+
+  if (!window.opener) { $('intro').textContent = 'Open this recorder from the Chorus Practice Room page.'; return; }
+
+  window.addEventListener('message', function (event) {
+    if (event.source !== window.opener || !/^https:\/\/[a-z0-9-]+\.googleusercontent\.com$/.test(event.origin)) return;
+    var message = event.data || {};
+    if (message.type === 'start' && !parentOrigin) {
+      parentOrigin = event.origin;
+      $('title').textContent = message.track || 'Record without a track';
+      $('intro').textContent = 'Make sure your voice comes through clearly over the track, while keeping the music loud enough to hear. You can listen back before you send.';
+      /* After-school absences: the student speaks first, then starts the track. */
+      speakFirst = !!message.speakFirst;
+      if (message.audio instanceof Blob) { track = new Audio(URL.createObjectURL(message.audio)); track.preload = 'auto'; }
+      if (speakFirst) $('intro').innerHTML = '<b>First say the song, the page(s), and what I should be listening for.</b> Then ' + (track ? 'tap <b>Start the track</b> and sing.' : 'sing.') + ' Make sure your voice comes through clearly. You can listen back before you send.';
+      (Array.isArray(message.notes) ? message.notes : []).forEach(function (a) {
+        var h = document.createElement('h2'), p = document.createElement('p');
+        h.textContent = a.title; p.textContent = a.text; $('notes').append(h, p); $('notes').hidden = false;
+      });
+      if (message.music) {
+        message.music.items.forEach(function (p) { $('pdf').add(new Option(p.name, p.id)); });
+        $('pdf').value = message.music.id; $('pdfRow').hidden = message.music.items.length < 2;
+        $('musicBox').hidden = false;
+        if (recall() === 'on') toggleMusic();
+      }
+      $('app').hidden = false; show('idle');
+    }
+    if (message.type === 'music' && message.id === $('pdf').value) {
+      clearTimeout(waiting);
+      if (message.file instanceof Blob) openMusic(message.file, message.id);
+      else { asked = ''; musicReady = true; gate(); $('musicNote').textContent = 'The sheet music did not load. Tap Hide, then Show, to try again. You can still record.'; }
+    }
+    if (message.type === 'saved') {
+      clearTimeout(slow);
+      sent = true; say('Sent! You can close this window or record another.', 'good');
+      $('again').disabled = false; $('send').hidden = true;
+    }
+    if (message.type === 'failed') {
+      clearTimeout(slow);
+      say('Not sent. ' + message.reason + ' Try again, or save a copy.', 'bad');
+      $('send').disabled = $('again').disabled = false;
+    }
+  });
+  /* Phones can pause the practice page while this one is open, so keep asking. */
+  var asks = 0, asking = setInterval(ask, 1000);
+  function ask() {
+    if (parentOrigin) { clearInterval(asking); return; }
+    window.opener.postMessage({ type: 'ready' }, '*');
+    if (++asks === 6) $('intro').textContent = 'Still connecting. Switch to the Chorus Practice Room tab for a moment, then come back here.';
+  }
+  ask();
+
+  var musicOn = false, musicReady = true, asked = '', waiting = null, viewer = null;
+  function recall() { try { return localStorage.getItem('music'); } catch (e) { return ''; } }
+  function toggleMusic() {
+    musicOn = !musicOn;
+    try { localStorage.setItem('music', musicOn ? 'on' : 'off'); } catch (e) {}
+    $('music').hidden = !musicOn; $('main').classList.toggle('wide', musicOn);
+    $('musicToggle').textContent = musicOn ? 'Hide Sheet Music' : 'Show Sheet Music';
+    $('musicToggle').setAttribute('aria-pressed', String(musicOn));
+    if (musicOn) askMusic();
+    gate();
+  }
+  /* Recording, and the track with it, waits until the first page of music can be seen. */
+  function gate() {
+    var wait = musicOn && !musicReady;
+    $('record').disabled = wait;
+    $('record').textContent = wait ? 'Waiting for the music…' : 'Record';
+  }
+  function askMusic() {
+    if (asked === $('pdf').value) return;
+    musicReady = false; gate();
+    asked = $('pdf').value;
+    if (viewer) viewer.close();
+    viewer = null; $('pages').innerHTML = ''; $('musicNote').textContent = 'Loading the sheet music…';
+    window.opener.postMessage({ type: 'wantMusic', id: asked }, parentOrigin);
+    clearTimeout(waiting);
+    waiting = setTimeout(function () {
+      $('musicNote').textContent = 'Still loading. On a phone, switch to the Practice Room tab for a moment, then come back. Or tap Hide Sheet Music to record without it.';
+    }, 8000);
+  }
+  $('musicToggle').onclick = toggleMusic;
+  $('pdf').onchange = askMusic;
+  function openMusic(file, id) {
+    $('musicNote').textContent = 'Opening the sheet music…';
+    Promise.resolve().then(function () { return window.showMusic($('pages'), file); }).then(function (opened) {
+      if (id !== $('pdf').value) { opened.close(); return; }
+      viewer = opened; $('musicNote').textContent = ''; musicReady = true; gate();
+    }, function () { musicReady = true; gate(); $('musicNote').textContent = 'The sheet music could not be shown here. You can still record.'; });
+  }
+
+  /* Phones can cut off the microphone when another tab or app is in front. */
+  document.addEventListener('visibilitychange', function () {
+    if (document.hidden && recorder && recorder.state === 'recording') left = true;
+  });
+
+  function micProblem(err) {
+    if (err.name === 'NotAllowedError') return 'The microphone is blocked. Allow it for this site in your browser settings. If you cannot, tell your teacher.';
+    if (err.name === 'NotFoundError') return 'No microphone was found. Check that one is connected.';
+    if (err.name === 'NotReadableError') return 'Another tab or app is using the microphone. Close it and try again.';
+    return 'The microphone did not start. ' + err.message;
+  }
+
+  /* Chrome and Android leave the length out of WebM files, so players show 0:00. This writes it in. */
+  async function addLength(file, ms) {
+    try {
+      if (file.type !== 'audio/webm') return file;
+      var head = new Uint8Array(await file.slice(0, 4096).arrayBuffer()), at = -1;
+      for (var i = 0; i < head.length - 12; i++) {
+        if (head[i] === 0x15 && head[i + 1] === 0x49 && head[i + 2] === 0xA9 && head[i + 3] === 0x66) { at = i + 4; break; }
+      }
+      if (at < 0) return file;
+      var width = Math.clz32(head[at]) - 23, size = head[at] & (0xFF >> width);
+      for (var j = 1; j < width; j++) size = size * 256 + head[at + j];
+      var start = at + width, end = start + size;
+      if (width > 8 || end > head.length) return file;
+      for (var k = start; k < end - 2; k++) if (head[k] === 0x44 && head[k + 1] === 0x89 && head[k + 2] === 0x88) return file;
+      var newSize = new Uint8Array(8), total = size + 11;
+      newSize[0] = 1; new DataView(newSize.buffer).setUint32(4, total);
+      var length = new Uint8Array(11); length.set([0x44, 0x89, 0x88]);
+      new DataView(length.buffer).setFloat64(3, ms);
+      return new Blob([head.slice(0, at), newSize, head.slice(start, end), length, file.slice(end)], { type: file.type });
+    } catch (e) { return file; }
+  }
+
+  function cleanUp() {
+    clearInterval(tick); cancelAnimationFrame(frame); $('level').style.transform = 'scaleX(0)';
+    if (track) track.pause();
+    if (stream) stream.getTracks().forEach(function (t) { t.stop(); });
+    if (context) context.close();
+    stream = context = null;
+    if (awake) awake.release().catch(function () {});
+    awake = null;
+  }
+
+  function meter() {
+    context.resume();
+    var analyser = context.createAnalyser(), data = new Float32Array(1024);
+    analyser.fftSize = 1024; context.createMediaStreamSource(stream).connect(analyser);
+    (function draw() {
+      analyser.getFloatTimeDomainData(data);
+      var sum = 0; for (var i = 0; i < data.length; i++) sum += data[i] * data[i];
+      $('level').style.transform = 'scaleX(' + Math.min(1, Math.sqrt(sum / data.length) * 4) + ')';
+      frame = requestAnimationFrame(draw);
+    })();
+  }
+
+  $('record').onclick = async function () {
+    $('record').disabled = true; say('Allow the microphone if your browser asks.');
+    try {
+      /* Phones only allow sound that starts from a tap, so start the meter and unlock the track now. */
+      context = new AudioContext(); context.resume();
+      if (track) { track.muted = true; track.play().then(function () { track.pause(); track.muted = false; }, function () { track.muted = false; }); }
+      /* Speech clean-up is off because it damages sung notes. */
+      stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+      /* Keeps the screen on so a long piece is not cut off by sleep. */
+      try { awake = await navigator.wakeLock.request('screen'); } catch (e) {}
+      meter(); say('Get ready…');
+      for (var n = 3; n > 0; n--) { $('clock').textContent = n; await new Promise(function (r) { setTimeout(r, 1000); }); }
+      var types = ['audio/webm;codecs=opus', 'audio/mp4'];
+      if ('GestureEvent' in window) types.reverse(); /* Safari */
+      var type = types.filter(function (t) { return MediaRecorder.isTypeSupported(t); })[0];
+      var chunks = [];
+      recorder = new MediaRecorder(stream, { mimeType: type, audioBitsPerSecond: 128000 });
+      recorder.ondataavailable = function (e) { if (e.data.size) chunks.push(e.data); };
+      recorder.onstop = async function () {
+        seconds = (Date.now() - started) / 1000; cleanUp();
+        blob = await addLength(new Blob(chunks, { type: recorder.mimeType.split(';')[0] }), seconds * 1000);
+        if ($('playback').src) URL.revokeObjectURL($('playback').src);
+        $('playback').src = $('copy').href = URL.createObjectURL(blob);
+        $('copy').download = 'chorus-recording' + (blob.type === 'audio/mp4' ? '.m4a' : '.webm');
+        $('clock').textContent = clock(seconds); sent = false;
+        $('send').hidden = false; $('send').disabled = false; show('review');
+        if (left) say('You left this page while recording, so part of your voice may be missing. Listen all the way through before you send.', 'bad');
+        else say('Listen back, then send it.');
+      };
+      left = false; recorder.start(1000); started = Date.now();
+      $('clock').textContent = '0:00'; show('live'); say('Recording');
+      if (track && $('withTrack').checked) {
+        if (speakFirst) { $('startTrack').hidden = false; say('Recording. Speak first, then start the track.'); }
+        else playTrack();
+      }
+      tick = setInterval(function () {
+        var s = (Date.now() - started) / 1000; $('clock').textContent = clock(s);
+        if (s >= MAX_SECONDS && recorder.state === 'recording') recorder.stop();
+      }, 250);
+    } catch (err) {
+      if (recorder && recorder.state === 'recording') { recorder.onstop = null; recorder.stop(); }
+      cleanUp(); $('clock').textContent = '0:00'; show('idle'); say(micProblem(err), 'bad');
+    }
+    gate();
+  };
+  function playTrack() {
+    track.muted = false; track.currentTime = 0;
+    track.play().catch(function () { say('Recording, but the track could not play on this device.', 'bad'); });
+  }
+  $('startTrack').onclick = function () { $('startTrack').hidden = true; say('Recording'); playTrack(); };
+  $('stop').onclick = function () { if (recorder.state === 'recording') recorder.stop(); };
+  $('again').onclick = function () { $('playback').pause(); blob = null; $('clock').textContent = '0:00'; say(''); show('idle'); };
+  $('send').onclick = function () {
+    if (window.opener.closed) { say('The practice page was closed. Save a copy, reopen the page, and turn in the file there.', 'bad'); return; }
+    $('playback').pause(); $('send').disabled = $('again').disabled = true; say('Sending. Keep both pages open…');
+    clearTimeout(slow);
+    slow = setTimeout(function () { say('Still sending. If you are on a phone, switch to the Chorus Practice Room tab to finish.'); }, 10000);
+    window.opener.postMessage({ type: 'recording', blob: blob, length: clock(seconds) }, parentOrigin);
+  };
+  window.addEventListener('beforeunload', function (e) { if (blob && !sent) e.preventDefault(); });
+})();
+</script>
+</body>
+</html>
